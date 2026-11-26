@@ -1,0 +1,16 @@
+# Environments
+.venv/
+venv/
+.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Data caches & generated outputs
+data/raw/sdv/*.parquet
+data/raw/nba_api/*.json
+data/raw/upcoming/*
+data/processed/*.parquet
+data/processed/*.sqlite
+data/processed/*.db

@@ -1,0 +1,7 @@
+pandas>=2.2.0
+pyarrow>=18.0.0
+requests>=2.32.0
+nba_api>=1.11.0
+nbainjuries>=1.1.0
+python-dotenv>=1.0.0
+pytest>=8.0.0
