@@ -31,6 +31,7 @@ from src.ingest.sdv import load_sdv_season
 from src.ingest.upcoming import fetch_latest_injuries, fetch_upcoming_slate
 from src.transform.labels import build_games_master
 from src.transform.normalize import normalize_nba_api_game, normalize_sdv_season
+from src.transform.team_recent import export_team_recent
 from src.transform.verify import run_verification
 from src.utils.storage import save_core_tables, save_upcoming_tables
 from src.utils.time_utils import end_year_to_season_str, iter_season_end_years, now_et
@@ -239,6 +240,57 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def cmd_team_recent(args: argparse.Namespace) -> int:
+    """Extract last N games per team with team-perspective Q1–Q10 stats & rates."""
+    ensure_directories()
+    teams_filter = [t.strip() for t in args.team.split(",")] if args.team else None
+    games_df, summary_df, written = export_team_recent(
+        n_games=args.n,
+        season=args.season,
+        teams=teams_filter,
+        export_csv=not args.no_csv,
+    )
+
+    display_cols = [
+        "team",
+        "games",
+        "wins",
+        "avg_margin",
+        "q1_win_pct",
+        "q2_2plus_dd_pct",
+        "q3_bench_more_pct",
+        "q4_more_tov_pct",
+        "q5_more_pf_pct",
+        "q6_both_lead_q4_pct",
+        "q7_both_q1_25_pct",
+        "q8_any_30plus_pct",
+        "q9_any_5plus_3pm_pct",
+        "q10_loser_25plus_pct",
+    ]
+    short_headers = {
+        "team": "TEAM",
+        "games": "GP",
+        "wins": "W",
+        "avg_margin": "MRG",
+        "q1_win_pct": "Q1_W%",
+        "q2_2plus_dd_pct": "Q2_DD%",
+        "q3_bench_more_pct": "Q3_BN%",
+        "q4_more_tov_pct": "Q4_TO%",
+        "q5_more_pf_pct": "Q5_PF%",
+        "q6_both_lead_q4_pct": "Q6_Q4%",
+        "q7_both_q1_25_pct": "Q7_Q1%",
+        "q8_any_30plus_pct": "Q8_30%",
+        "q9_any_5plus_3pm_pct": "Q9_3M%",
+        "q10_loser_25plus_pct": "Q10_L%",
+    }
+    print(f"\nLAST {args.n} GAMES PER TEAM — Q1–Q10 SUMMARY ({len(summary_df)} teams, {len(games_df)} team-games)")
+    print(summary_df[display_cols].rename(columns=short_headers).to_string(index=False))
+    print("\nSaved files:")
+    for label, path in written.items():
+        print(f"  - {label}: {path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cli.py",
@@ -293,6 +345,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--spot-checks", type=int, default=3, help="Number of random games to spot-check")
     p_ver.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible spot-checks")
     p_ver.set_defaults(func=cmd_verify)
+
+    # team-recent
+    p_rec = sub.add_parser(
+        "team-recent",
+        help="Extract last N games per team (team-perspective Q1–Q10 game logs & summary)",
+    )
+    p_rec.add_argument("--n", type=int, default=10, help="Number of most recent games per team (default: 10)")
+    p_rec.add_argument("--season", default=None, help="Optional season filter (e.g. 2026-27)")
+    p_rec.add_argument("--team", default=None, help="Optional comma-separated team codes (e.g. BOS,LAL)")
+    p_rec.add_argument("--no-csv", action="store_true", help="Write Parquet only (skip CSV export)")
+    p_rec.set_defaults(func=cmd_team_recent)
 
     return parser
 

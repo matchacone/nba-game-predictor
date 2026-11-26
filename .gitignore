@@ -12,5 +12,6 @@ data/raw/sdv/*.parquet
 data/raw/nba_api/*.json
 data/raw/upcoming/*
 data/processed/*.parquet
+data/processed/*.csv
 data/processed/*.sqlite
 data/processed/*.db
