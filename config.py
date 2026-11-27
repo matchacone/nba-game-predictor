@@ -13,6 +13,8 @@ ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 RAW_DIR = DATA_DIR / "raw"
 PROCESSED_DIR = DATA_DIR / "processed"
+MODELS_DIR = ROOT_DIR / "models"
+PREDICTIONS_DIR = PROCESSED_DIR / "predictions"
 
 SDV_RAW_DIR = RAW_DIR / "sdv"
 NBA_API_RAW_DIR = RAW_DIR / "nba_api"
@@ -23,9 +25,13 @@ UPCOMING_RAW_DIR = RAW_DIR / "upcoming"
 GAMES_MASTER_PATH = PROCESSED_DIR / "games_master.parquet"
 TEAM_BOX_PATH = PROCESSED_DIR / "team_box.parquet"
 PLAYER_BOX_PATH = PROCESSED_DIR / "player_box.parquet"
+FEATURES_LAST10_PATH = PROCESSED_DIR / "features_last10.parquet"
 UPCOMING_SLATE_PATH = PROCESSED_DIR / "upcoming_slate.parquet"
 UPCOMING_INJURIES_PATH = PROCESSED_DIR / "upcoming_injuries.parquet"
 SQLITE_DB_PATH = PROCESSED_DIR / "nba_pipeline.sqlite"
+
+# Rolling feature window default
+DEFAULT_RECENT_WINDOW = 10
 
 # Optional SQLite mirror
 ENABLE_SQLITE_MIRROR = os.getenv("ENABLE_SQLITE_MIRROR", "0").strip().lower() in {
@@ -183,12 +189,14 @@ TARGET_LABEL_COLUMNS = [
 
 
 def ensure_directories() -> None:
-    """Create required data directories if they do not exist."""
+    """Create required data and model directories if they do not exist."""
     for d in (
         SDV_RAW_DIR,
         NBA_API_RAW_DIR,
         ODDS_RAW_DIR,
         UPCOMING_RAW_DIR,
         PROCESSED_DIR,
+        MODELS_DIR,
+        PREDICTIONS_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)

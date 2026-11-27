@@ -5,3 +5,7 @@ nba_api>=1.11.0
 nbainjuries>=1.1.0
 python-dotenv>=1.0.0
 pytest>=8.0.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+scipy>=1.14.0
+joblib>=1.4.0

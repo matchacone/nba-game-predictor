@@ -1,11 +1,13 @@
 """Command-line interface for the NBA Data Ingestion & Label Pipeline.
 
 Subcommands:
-  backfill     --start-season 2021-22 --end-season 2026-27 [--force] [--skip-nba-ids] [--sqlite]
-  update       [--since YYYY-MM-DD] [--sqlite]
-  ingest-odds  --path data/raw/odds/<file.csv> [--odds-format auto|american|decimal] [--sqlite]
-  upcoming     [--all-dates] [--sqlite]
-  verify       [--spot-checks 3] [--seed 42]
+  backfill        --start-season 2021-22 --end-season 2026-27 [--force] [--skip-nba-ids] [--sqlite]
+  update          [--since YYYY-MM-DD] [--sqlite]
+  ingest-odds     --path data/raw/odds/<file.csv> [--odds-format auto|american|decimal] [--sqlite]
+  upcoming        [--all-dates] [--sqlite]
+  verify          [--spot-checks 3] [--seed 42]
+  team-recent     [--n 10] [--season YYYY-YY] [--team BOS,LAL] [--no-csv]
+  build-features  [--window 10] [--output PATH]
 """
 
 from __future__ import annotations
@@ -13,18 +15,19 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import timedelta
 
 import pandas as pd
 
 from config import (
     DEFAULT_END_SEASON,
+    DEFAULT_RECENT_WINDOW,
     DEFAULT_START_SEASON,
     GAMES_MASTER_PATH,
     PLAYER_BOX_PATH,
     TEAM_BOX_PATH,
     ensure_directories,
 )
+from src.features.last10 import FEATURE_COLUMNS, export_last10_features
 from src.ingest.nba_api_client import NBAApiV3Client
 from src.ingest.odds_historical import ingest_historical_odds_into_master
 from src.ingest.sdv import load_sdv_season
@@ -291,6 +294,26 @@ def cmd_team_recent(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_features(args: argparse.Namespace) -> int:
+    """Build leak-free rolling last-N matchup feature dataset for Q1–Q10 modeling."""
+    ensure_directories()
+    features_df, out_path = export_last10_features(
+        window=args.window,
+        output_path=args.output,
+    )
+    full_mask = features_df["has_full_window"]
+    full_nulls = int(features_df.loc[full_mask, FEATURE_COLUMNS].isna().sum().sum())
+    print(
+        f"Built rolling last-{args.window} feature matrix -> {out_path}\n"
+        f"  Total games        : {len(features_df):,}\n"
+        f"  Full-window games  : {int(full_mask.sum()):,} "
+        f"({100.0 * full_mask.mean():.1f}%)\n"
+        f"  Feature columns    : {len(FEATURE_COLUMNS)}\n"
+        f"  Full-window NaNs   : {full_nulls}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cli.py",
@@ -351,11 +374,34 @@ def build_parser() -> argparse.ArgumentParser:
         "team-recent",
         help="Extract last N games per team (team-perspective Q1–Q10 game logs & summary)",
     )
-    p_rec.add_argument("--n", type=int, default=10, help="Number of most recent games per team (default: 10)")
+    p_rec.add_argument(
+        "--n",
+        type=int,
+        default=DEFAULT_RECENT_WINDOW,
+        help=f"Number of most recent games per team (default: {DEFAULT_RECENT_WINDOW})",
+    )
     p_rec.add_argument("--season", default=None, help="Optional season filter (e.g. 2026-27)")
     p_rec.add_argument("--team", default=None, help="Optional comma-separated team codes (e.g. BOS,LAL)")
     p_rec.add_argument("--no-csv", action="store_true", help="Write Parquet only (skip CSV export)")
     p_rec.set_defaults(func=cmd_team_recent)
+
+    # build-features
+    p_feat = sub.add_parser(
+        "build-features",
+        help="Build leak-free rolling last-N matchup feature Parquet for Q1–Q10 modeling",
+    )
+    p_feat.add_argument(
+        "--window",
+        type=int,
+        default=DEFAULT_RECENT_WINDOW,
+        help=f"Rolling prior-games window size per team (default: {DEFAULT_RECENT_WINDOW})",
+    )
+    p_feat.add_argument(
+        "--output",
+        default=None,
+        help="Optional custom output Parquet path (defaults to data/processed/features_last{window}.parquet)",
+    )
+    p_feat.set_defaults(func=cmd_build_features)
 
     return parser
 

@@ -1,10 +1,12 @@
-"""Extract the last N games per NBA team from team-centric perspective for Q1–Q10 analysis.
+"""Team-centric chronological Q1–Q10 game logs and last-N games extraction.
 
-Produces two analysis-ready tables:
-  1. team_last{N}_games   : 30 * N rows (each team's N most recent games, with asymmetric
-                            questions flipped to that team's own perspective).
-  2. team_last{N}_summary : 30 rows (1 per team, aggregating hit rates and raw averages
-                            over each team's last N games).
+Provides reusable building blocks shared by both `cli.py team-recent` and the
+rolling last-N feature pipeline (`src/features/last10.py`):
+  1. `build_team_game_logs`   : Full chronological team-perspective log (2 rows per game,
+                                asymmetric Q1/Q3/Q4/Q5 & Q4 margins oriented to `team`).
+  2. `summarize_team_window`  : 1-row-per-team summary over any windowed game log.
+  3. `build_team_recent_tables` / `export_team_recent` : Last-N games per team & 30-team
+                                summary export (Parquet + CSV).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from config import (
+    DEFAULT_RECENT_WINDOW,
     GAMES_MASTER_PATH,
     PLAYER_BOX_PATH,
     PROCESSED_DIR,
@@ -25,25 +28,39 @@ from src.utils.teams import normalize_team_code
 
 logger = logging.getLogger(__name__)
 
+# Cap rest_days at 7 so offseason / All-Star breaks represent "fully rested" cleanly.
+MAX_REST_DAYS = 7
 
-def build_team_recent_tables(
+
+def build_team_game_logs(
     games_master: pd.DataFrame,
     team_box: pd.DataFrame,
     player_box: pd.DataFrame,
     *,
-    n_games: int = 10,
     season: str | None = None,
     teams: list[str] | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Extract each team's last `n_games` games and a 30-team summary for Q1–Q10.
+) -> pd.DataFrame:
+    """Build the full chronological team-perspective game log for Q1–Q10 analysis.
 
-    Asymmetric questions (Q1 win, Q3 bench, Q4 turnovers, Q5 personal fouls) are
-    oriented from `team`'s own perspective (e.g., `team_bench_more = team_bench_pts > opp_bench_pts`).
-    Symmetric game-level questions (Q2 2+ DD, Q6 both lead Q4, Q7 both Q1 25+,
-    Q8 any 30+, Q9 any 5+ 3PM, Q10 loser 25+) are kept alongside team-specific
-    breakdowns (e.g., `team_q1_25plus`, `team_any_30plus`, `opp_any_30plus`).
+    Asymmetric questions (Q1 win, Q3 bench, Q4 turnovers, Q5 personal fouls) and
+    Q4 margins are oriented from `team`'s own perspective. Symmetric game-level
+    questions (Q2, Q6, Q7, Q8, Q9, Q10) are preserved alongside team/opponent
+    breakdowns (`team_q1_25plus`, `team_any_30plus`, `team_25plus`, etc.) and
+    pre-game schedule context (`rest_days`, `is_b2b`, `games_in_season`).
     """
     tb = team_box.copy()
+    tb = tb.sort_values(["team", "game_date_et", "game_key"], kind="mergesort").reset_index(drop=True)
+
+    # Pre-game schedule context computed on the full chronological team history
+    # before any season/team subsetting so openers have exact rest & season counts.
+    dates = pd.to_datetime(tb["game_date_et"])
+    prev_dates = dates.groupby(tb["team"]).shift(1)
+    # 0 rest days = back-to-back (played yesterday); cap at MAX_REST_DAYS
+    raw_rest = (dates - prev_dates).dt.days - 1
+    tb["rest_days"] = raw_rest.clip(lower=0, upper=MAX_REST_DAYS).fillna(MAX_REST_DAYS).astype("int16")
+    tb["is_b2b"] = (tb["rest_days"] == 0).astype("int8")
+    tb["games_in_season"] = tb.groupby(["team", "season"]).cumcount().astype("int16")
+
     if season:
         tb = tb[tb["season"] == season].copy()
     if teams:
@@ -51,14 +68,7 @@ def build_team_recent_tables(
         norm_teams.discard(None)
         tb = tb[tb["team"].isin(norm_teams)].copy()
 
-    # Sort chronologically and take the last N games per team
-    tb = tb.sort_values(["team", "game_date_et", "game_key"], kind="mergesort")
-    recent_tb = tb.groupby("team", group_keys=False).tail(n_games).copy()
-    recent_tb["game_rank_recent"] = (
-        recent_tb.groupby("team").cumcount(ascending=False) + 1
-    ).astype("int16")
-
-    # Join opponent's team_box row for the same game
+    # Join opponent's team_box row for the same game (from unfiltered team_box)
     opp_cols = ["game_key", "team", "q1_pts", "bench_pts", "tov", "pf", "possessions_est"]
     opp_tb = team_box[opp_cols].rename(
         columns={
@@ -70,7 +80,7 @@ def build_team_recent_tables(
             "possessions_est": "opp_possessions_est",
         }
     )
-    df = recent_tb.merge(opp_tb, on=["game_key", "opponent"], how="left")
+    df = tb.merge(opp_tb, on=["game_key", "opponent"], how="left")
 
     # Join game-level metadata & symmetric labels from games_master
     gm_cols = [
@@ -89,6 +99,7 @@ def build_team_recent_tables(
         "y_q8_any_30plus",
         "y_q9_any_5plus_3pm",
         "y_q10_loser_25plus",
+        "p_fair_home_open",
         "p_fair_home_close",
         "spread_home_close",
         "total_close",
@@ -96,17 +107,23 @@ def build_team_recent_tables(
     available_gm_cols = [c for c in gm_cols if c in games_master.columns]
     df = df.merge(games_master[available_gm_cols], on="game_key", how="left")
 
-    # Compute team-level player highs & DD counts from player_box for these games
-    recent_keys = set(df["game_key"].unique())
-    pb_sub = player_box[player_box["game_key"].isin(recent_keys)]
-    p_team_agg = (
-        pb_sub.groupby(["game_key", "team"], as_index=False)
-        .agg(
-            team_dd_count=("is_double_double", "sum"),
-            team_max_pts=("pts", "max"),
-            team_max_fg3m=("fg3m", "max"),
+    # Compute team-level player highs & DD counts from player_box
+    relevant_keys = set(df["game_key"].unique())
+    pb_sub = player_box[player_box["game_key"].isin(relevant_keys)]
+    if not pb_sub.empty:
+        p_team_agg = (
+            pb_sub.groupby(["game_key", "team"], as_index=False)
+            .agg(
+                team_dd_count=("is_double_double", "sum"),
+                team_max_pts=("pts", "max"),
+                team_max_fg3m=("fg3m", "max"),
+            )
         )
-    )
+    else:
+        p_team_agg = pd.DataFrame(
+            columns=["game_key", "team", "team_dd_count", "team_max_pts", "team_max_fg3m"]
+        )
+
     p_opp_agg = p_team_agg.rename(
         columns={
             "team": "opponent",
@@ -128,8 +145,9 @@ def build_team_recent_tables(
     ):
         df[col] = df[col].fillna(0).astype("int16")
 
-    # Orient Q4 margins & asymmetric Q1/Q3/Q4/Q5 flags from `team`'s perspective
+    # Orient margins & asymmetric Q1/Q3/Q4/Q5 flags from `team`'s perspective
     df["pts_margin"] = (df["pts"] - df["opp_pts"]).astype("int16")
+    df["is_close_game"] = (df["pts_margin"].abs() <= 6).astype("int8")
     df["q4_max_team_margin"] = np.where(
         df["is_home"], df["q4_max_home_margin"], -df["q4_min_home_margin"]
     ).astype("int16")
@@ -154,11 +172,11 @@ def build_team_recent_tables(
     df["q9_team_any_5plus_3pm"] = (df["team_max_fg3m"] >= 5).astype("int8")
     df["q9_opp_any_5plus_3pm"] = (df["opp_max_fg3m"] >= 5).astype("int8")
     df["q10_game_loser_25plus"] = df["y_q10_loser_25plus"].astype("int8")
+    df["q10_team_25plus"] = (df["team_max_pts"] >= 25).astype("int8")
+    df["q10_opp_25plus"] = (df["opp_max_pts"] >= 25).astype("int8")
 
-    # Order game-level columns cleanly
-    game_level_cols = [
+    ordered_cols = [
         "team",
-        "game_rank_recent",
         "game_date_et",
         "game_key",
         "season",
@@ -166,10 +184,14 @@ def build_team_recent_tables(
         "opponent",
         "is_home",
         "is_overtime",
+        "rest_days",
+        "is_b2b",
+        "games_in_season",
         # Scores & raw stats
         "pts",
         "opp_pts",
         "pts_margin",
+        "is_close_game",
         "q1_pts",
         "opp_q1_pts",
         "bench_pts",
@@ -207,16 +229,20 @@ def build_team_recent_tables(
         "q9_team_any_5plus_3pm",
         "q9_opp_any_5plus_3pm",
         "q10_game_loser_25plus",
+        "q10_team_25plus",
+        "q10_opp_25plus",
     ]
-    games_out = (
-        df[game_level_cols]
+    return (
+        df[ordered_cols]
         .sort_values(["team", "game_date_et", "game_key"], kind="mergesort")
         .reset_index(drop=True)
     )
 
-    # Build 30-team summary over each team's last N games
+
+def summarize_team_window(team_games: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate a windowed team-perspective game log into a 1-row-per-team summary."""
     summary = (
-        games_out.groupby("team", as_index=False)
+        team_games.groupby("team", as_index=False)
         .agg(
             games=("game_key", "count"),
             first_date_et=("game_date_et", "min"),
@@ -226,11 +252,16 @@ def build_team_recent_tables(
             avg_pts=("pts", lambda s: round(float(s.mean()), 1)),
             avg_opp_pts=("opp_pts", lambda s: round(float(s.mean()), 1)),
             avg_margin=("pts_margin", lambda s: round(float(s.mean()), 1)),
+            std_pts_margin=("pts_margin", lambda s: round(float(s.std(ddof=0)), 2)),
+            close_game_pct=("is_close_game", lambda s: round(100.0 * s.mean(), 1)),
+            avg_possessions=("possessions_est", lambda s: round(float(s.mean()), 1)),
             q2_2plus_dd_pct=("q2_game_two_plus_dd", lambda s: round(100.0 * s.mean(), 1)),
             avg_team_dd=("team_dd_count", lambda s: round(float(s.mean()), 2)),
+            avg_opp_dd=("opp_dd_count", lambda s: round(float(s.mean()), 2)),
             q3_bench_more_pct=("q3_team_bench_more", lambda s: round(100.0 * s.mean(), 1)),
             avg_bench_pts=("bench_pts", lambda s: round(float(s.mean()), 1)),
             avg_opp_bench_pts=("opp_bench_pts", lambda s: round(float(s.mean()), 1)),
+            avg_bench_min=("bench_min", lambda s: round(float(s.mean()), 1)),
             q4_more_tov_pct=("q4_team_more_tov", lambda s: round(100.0 * s.mean(), 1)),
             avg_tov=("tov", lambda s: round(float(s.mean()), 1)),
             avg_opp_tov=("opp_tov", lambda s: round(float(s.mean()), 1)),
@@ -240,25 +271,61 @@ def build_team_recent_tables(
             q6_both_lead_q4_pct=("q6_game_both_lead_q4", lambda s: round(100.0 * s.mean(), 1)),
             q7_both_q1_25_pct=("q7_game_both_q1_25plus", lambda s: round(100.0 * s.mean(), 1)),
             q7_team_q1_25_pct=("q7_team_q1_25plus", lambda s: round(100.0 * s.mean(), 1)),
+            q7_opp_q1_25_pct=("q7_opp_q1_25plus", lambda s: round(100.0 * s.mean(), 1)),
             avg_q1_pts=("q1_pts", lambda s: round(float(s.mean()), 1)),
             avg_opp_q1_pts=("opp_q1_pts", lambda s: round(float(s.mean()), 1)),
             q8_any_30plus_pct=("q8_game_any_30plus", lambda s: round(100.0 * s.mean(), 1)),
             q8_team_30plus_pct=("q8_team_any_30plus", lambda s: round(100.0 * s.mean(), 1)),
             q8_opp_30plus_pct=("q8_opp_any_30plus", lambda s: round(100.0 * s.mean(), 1)),
+            avg_team_max_pts=("team_max_pts", lambda s: round(float(s.mean()), 1)),
+            avg_opp_max_pts=("opp_max_pts", lambda s: round(float(s.mean()), 1)),
             q9_any_5plus_3pm_pct=("q9_game_any_5plus_3pm", lambda s: round(100.0 * s.mean(), 1)),
             q9_team_5plus_3pm_pct=("q9_team_any_5plus_3pm", lambda s: round(100.0 * s.mean(), 1)),
             q9_opp_5plus_3pm_pct=("q9_opp_any_5plus_3pm", lambda s: round(100.0 * s.mean(), 1)),
+            avg_team_max_fg3m=("team_max_fg3m", lambda s: round(float(s.mean()), 2)),
+            avg_opp_max_fg3m=("opp_max_fg3m", lambda s: round(float(s.mean()), 2)),
             q10_loser_25plus_pct=("q10_game_loser_25plus", lambda s: round(100.0 * s.mean(), 1)),
+            q10_team_25plus_pct=("q10_team_25plus", lambda s: round(100.0 * s.mean(), 1)),
+            q10_opp_25plus_pct=("q10_opp_25plus", lambda s: round(100.0 * s.mean(), 1)),
         )
         .sort_values("team")
         .reset_index(drop=True)
     )
-    return games_out, summary
+    return summary
+
+
+def build_team_recent_tables(
+    games_master: pd.DataFrame,
+    team_box: pd.DataFrame,
+    player_box: pd.DataFrame,
+    *,
+    n_games: int = DEFAULT_RECENT_WINDOW,
+    season: str | None = None,
+    teams: list[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Extract each team's last `n_games` games and a 30-team summary for Q1–Q10."""
+    logs = build_team_game_logs(
+        games_master,
+        team_box,
+        player_box,
+        season=season,
+        teams=teams,
+    )
+
+    recent_games = logs.groupby("team", group_keys=False).tail(n_games).copy()
+    recent_games.insert(
+        1,
+        "game_rank_recent",
+        (recent_games.groupby("team").cumcount(ascending=False) + 1).astype("int16"),
+    )
+    recent_games = recent_games.reset_index(drop=True)
+    summary = summarize_team_window(recent_games)
+    return recent_games, summary
 
 
 def export_team_recent(
     *,
-    n_games: int = 10,
+    n_games: int = DEFAULT_RECENT_WINDOW,
     season: str | None = None,
     teams: list[str] | None = None,
     output_dir: Path = PROCESSED_DIR,
