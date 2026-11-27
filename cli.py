@@ -8,12 +8,16 @@ Subcommands:
   verify          [--spot-checks 3] [--seed 42]
   team-recent     [--n 10] [--season YYYY-YY] [--team BOS,LAL] [--no-csv]
   build-features  [--window 10] [--output PATH]
+  backtest        [--window 10] [--no-holdout]
+  train           [--window 10] [--cutoff YYYY-MM-DD]
+  predict         [--date YYYY-MM-DD] [--matchups LAL@BOS,OKC@DEN] [--market-weight 0.0]
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+from pathlib import Path
 import sys
 
 import pandas as pd
@@ -22,12 +26,17 @@ from config import (
     DEFAULT_END_SEASON,
     DEFAULT_RECENT_WINDOW,
     DEFAULT_START_SEASON,
+    FEATURES_LAST10_PATH,
     GAMES_MASTER_PATH,
+    MODELS_DIR,
     PLAYER_BOX_PATH,
+    PROCESSED_DIR,
     TEAM_BOX_PATH,
     ensure_directories,
 )
 from src.features.last10 import FEATURE_COLUMNS, export_last10_features
+from src.models.predict import parse_matchups_arg, predict_upcoming
+from src.models.train import run_backtest, train_and_save
 from src.ingest.nba_api_client import NBAApiV3Client
 from src.ingest.odds_historical import ingest_historical_odds_into_master
 from src.ingest.sdv import load_sdv_season
@@ -314,6 +323,100 @@ def cmd_build_features(args: argparse.Namespace) -> int:
     return 0
 
 
+def _features_path_for_window(window: int) -> Path:
+    return (
+        FEATURES_LAST10_PATH
+        if window == DEFAULT_RECENT_WINDOW
+        else PROCESSED_DIR / f"features_last{window}.parquet"
+    )
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    """Run expanding-window seasonal CV + optional holdout evaluation for Q1–Q10."""
+    ensure_directories()
+    feat_path = Path(args.features) if args.features else _features_path_for_window(args.window)
+    result = run_backtest(
+        features_path=feat_path,
+        include_holdout=not args.no_holdout,
+    )
+    cols = ["target", "n_games", "base_brier", "brier", "brier_skill_pct", "log_loss", "roc_auc", "ece"]
+    if not result["cv_summary"].empty:
+        print("\nEXPANDING-WINDOW CV SUMMARY (2023-24, 2024-25, 2025-26)")
+        print(result["cv_summary"][cols].round(4).to_string(index=False))
+    if not result["holdout_summary"].empty:
+        print("\nLIVE HOLDOUT SUMMARY (2026-27)")
+        print(result["holdout_summary"][cols].round(4).to_string(index=False))
+    print(f"\nSaved report -> {result['report_path']}")
+    print(f"Saved OOF    -> {result['oof_path']}")
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    """Train final Q1–Q10 models on all completed games and persist to models/latest/."""
+    ensure_directories()
+    feat_path = Path(args.features) if args.features else _features_path_for_window(args.window)
+    _, manifest, latest_dir = train_and_save(
+        features_path=feat_path,
+        window=args.window,
+        cutoff_date=args.cutoff,
+    )
+    print(
+        f"Trained Q1–Q10 model bundle -> {latest_dir}\n"
+        f"  Model class   : {manifest['model_class']}\n"
+        f"  Window        : last {manifest['window']} games\n"
+        f"  Train games   : {manifest['n_train_games']:,} "
+        f"({manifest['min_game_date_et']} .. {manifest['max_game_date_et']})"
+    )
+    return 0
+
+
+def cmd_predict(args: argparse.Namespace) -> int:
+    """Predict Q1–Q10 probabilities for upcoming matchups using each team's latest N games."""
+    ensure_directories()
+    matchups_df = (
+        parse_matchups_arg(args.matchups, game_date_et=args.date)
+        if args.matchups
+        else None
+    )
+    model_dir = Path(args.model_dir) if args.model_dir else MODELS_DIR / "latest"
+    preds_df, injuries_df, written = predict_upcoming(
+        model_dir=model_dir,
+        matchups_df=matchups_df,
+        market_weight=args.market_weight,
+    )
+
+    short_headers = {
+        "game_key": "GAME",
+        "p_q1_home_win": "Q1_HmW",
+        "p_q2_two_plus_dd": "Q2_DD",
+        "p_q3_home_bench_more": "Q3_Bn",
+        "p_q4_home_more_tov": "Q4_TO",
+        "p_q5_home_more_pf": "Q5_PF",
+        "p_q6_both_lead_q4": "Q6_Q4",
+        "p_q7_both_q1_25plus": "Q7_Q1",
+        "p_q8_any_30plus": "Q8_30+",
+        "p_q9_any_5plus_3pm": "Q9_3M",
+        "p_q10_loser_25plus": "Q10_L25",
+    }
+    show_cols = [c for c in short_headers if c in preds_df.columns]
+    display = preds_df[show_cols].copy()
+    for c in show_cols:
+        if c != "game_key":
+            display[c] = (display[c] * 100.0).round(1)
+    print("\nQ1–Q10 PREDICTED PROBABILITIES (%)")
+    print(display.rename(columns=short_headers).to_string(index=False))
+
+    if not injuries_df.empty:
+        print(f"\nINJURY ALERTS ({len(injuries_df)} Out/Doubtful/Questionable players on slate):")
+        print(injuries_df[["team", "player_name", "status", "reason"]].to_string(index=False))
+
+    if written:
+        print("\nSaved predictions:")
+        for label, path in written.items():
+            print(f"  - {label}: {path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cli.py",
@@ -402,6 +505,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional custom output Parquet path (defaults to data/processed/features_last{window}.parquet)",
     )
     p_feat.set_defaults(func=cmd_build_features)
+
+    # backtest
+    p_bt = sub.add_parser("backtest", help="Run expanding-window seasonal CV backtest for Q1–Q10")
+    p_bt.add_argument(
+        "--window",
+        type=int,
+        default=DEFAULT_RECENT_WINDOW,
+        help=f"Feature window size (default: {DEFAULT_RECENT_WINDOW})",
+    )
+    p_bt.add_argument("--features", default=None, help="Optional custom features Parquet path")
+    p_bt.add_argument("--no-holdout", action="store_true", help="Skip 2026-27 live holdout fold")
+    p_bt.set_defaults(func=cmd_backtest)
+
+    # train
+    p_tr = sub.add_parser("train", help="Train final Q1–Q10 models and save to models/latest/")
+    p_tr.add_argument(
+        "--window",
+        type=int,
+        default=DEFAULT_RECENT_WINDOW,
+        help=f"Feature window size (default: {DEFAULT_RECENT_WINDOW})",
+    )
+    p_tr.add_argument("--features", default=None, help="Optional custom features Parquet path")
+    p_tr.add_argument("--cutoff", default=None, help="Optional max game_date_et (YYYY-MM-DD)")
+    p_tr.set_defaults(func=cmd_train)
+
+    # predict
+    p_pr = sub.add_parser("predict", help="Predict Q1–Q10 probabilities for upcoming matchups")
+    p_pr.add_argument(
+        "--matchups",
+        default=None,
+        help="Manual comma-separated matchups in AWAY@HOME format (e.g. 'LAL@BOS,OKC@DEN')",
+    )
+    p_pr.add_argument("--date", default=None, help="Game date in ET (YYYY-MM-DD, default: today ET)")
+    p_pr.add_argument(
+        "--market-weight",
+        type=float,
+        default=0.0,
+        help="Optional log-odds weight [0..1] for live market p_fair_home on Q1 (default: 0.0)",
+    )
+    p_pr.add_argument("--model-dir", default=None, help="Optional saved model directory (default: models/latest)")
+    p_pr.set_defaults(func=cmd_predict)
 
     return parser
 

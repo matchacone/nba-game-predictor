@@ -16,4 +16,4 @@ data/processed/*.csv
 data/processed/*.sqlite
 data/processed/*.db
 data/processed/predictions/
-models/
+/models/
